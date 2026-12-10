@@ -1,0 +1,58 @@
+# Builds ghcr.io/<owner>/vod2pod-rss for the home server.
+#
+# What this fork changes: YouTube audio is downloaded by yt-dlp (in ranged chunks) and piped
+# into ffmpeg, instead of ffmpeg fetching the googlevideo URL itself. YouTube throttles that
+# single unchunked request to roughly real time, which makes full-episode downloads in podcast
+# apps very slow. See src/transcoder/mod.rs.
+#
+# Every Saturday the latest upstream (madiele/vod2pod-rss, including its yt-dlp bumps in
+# requirements.txt) is merged in before building, so the server's Sunday update gets a fresh
+# yt-dlp. The merge only exists inside the job and is never pushed. If it conflicts, the job
+# fails and GitHub sends an e-mail; the previous image keeps running.
+name: Homeserver image
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 3 * * 6" # Saturday 03:00 UTC
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+concurrency: homeserver-image
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Merge latest upstream
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git remote add upstream https://github.com/madiele/vod2pod-rss.git
+          git fetch upstream main
+          git merge --no-edit upstream/main
+          grep yt-dlp requirements.txt
+          echo "BUILD_DATE=$(date -u +%Y-%m-%d)" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test the transcoder (includes the yt-dlp pipe tests)
+        run: cargo test transcoder::
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/vod2pod-rss:latest
+            ghcr.io/${{ github.repository_owner }}/vod2pod-rss:${{ env.BUILD_DATE }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

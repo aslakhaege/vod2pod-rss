@@ -16,7 +16,7 @@ use tokio::sync::mpsc::channel;
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::mpsc::Sender;
 
-use crate::configs::AudioCodec;
+use crate::configs::{conf, AudioCodec, Conf, ConfName};
 use crate::provider;
 use crate::provider::MediaProvider;
 
@@ -46,7 +46,21 @@ impl FfmpegParameters {
 
 pub struct Transcoder {
     ffmpeg_command: Command,
+    /// Optional process whose stdout is piped into ffmpeg's stdin (yt-dlp for YouTube).
+    source_command: Option<Command>,
     expected_bytes_count: usize,
+}
+
+/// True for YouTube media URLs. These are downloaded by yt-dlp and piped into ffmpeg,
+/// because YouTube throttles ffmpeg's single unchunked HTTP request to roughly real time.
+fn is_youtube_url(url: &Url) -> bool {
+    match url.host_str() {
+        Some(host) => {
+            let host = host.trim_start_matches("www.").trim_start_matches("m.");
+            host == "youtube.com" || host.ends_with(".youtube.com") || host == "youtu.be"
+        }
+        None => false,
+    }
 }
 
 impl Transcoder {
@@ -54,28 +68,62 @@ impl Transcoder {
         let provider = provider::from(&ffmpeg_paramenters.url);
         provider.validate_url(&ffmpeg_paramenters.url).await?;
 
+        if is_youtube_url(&ffmpeg_paramenters.url) {
+            let source_command = Self::get_ytdlp_source_command(&ffmpeg_paramenters.url)?;
+            let ffmpeg_command =
+                Self::get_ffmpeg_command(ffmpeg_paramenters, "pipe:0", "pipe");
+            return Ok(Self {
+                ffmpeg_command,
+                source_command: Some(source_command),
+                expected_bytes_count: ffmpeg_paramenters.expected_bytes_count,
+            });
+        }
+
         let stream_url = provider.get_stream_url(&ffmpeg_paramenters.url).await?;
         provider::from(&stream_url)
             .validate_url(&stream_url)
             .await?;
 
-        let ffmpeg_command = Self::get_ffmpeg_command(&FfmpegParameters {
-            seek_time: ffmpeg_paramenters.seek_time,
-            url: stream_url,
-            audio_codec: ffmpeg_paramenters.audio_codec.to_owned(),
-            bitrate_kbit: ffmpeg_paramenters.bitrate_kbit,
-            max_rate_kbit: ffmpeg_paramenters.max_rate_kbit,
-            expected_bytes_count: ffmpeg_paramenters.expected_bytes_count,
-            timeout_in_seconds: ffmpeg_paramenters.timeout_in_seconds,
-        });
+        let ffmpeg_command = Self::get_ffmpeg_command(
+            ffmpeg_paramenters,
+            stream_url.as_str(),
+            "http,https,tcp,tls",
+        );
 
         Ok(Self {
             ffmpeg_command,
+            source_command: None,
             expected_bytes_count: ffmpeg_paramenters.expected_bytes_count,
         })
     }
 
-    fn get_ffmpeg_command(ffmpeg_paramenters: &FfmpegParameters) -> Command {
+    /// yt-dlp downloads the best audio stream in 10 MB ranged chunks (not throttled) and
+    /// writes it to stdout, which is piped into ffmpeg.
+    fn get_ytdlp_source_command(media_url: &Url) -> eyre::Result<Command> {
+        let extra_args: Vec<String> =
+            serde_json::from_str(conf().get(ConfName::YoutubeYtDlpExtraArgs)?.as_str()).map_err(
+                |_| {
+                    eyre::eyre!(
+                        r#"failed to parse YOUTUBE_YT_DLP_GET_URL_EXTRA_ARGS allowed syntax is ["arg1#", "arg2", "arg3", ...]"#
+                    )
+                },
+            )?;
+        let mut command = Command::new("yt-dlp");
+        command
+            .args(["--quiet", "--no-warnings", "--no-progress", "--no-playlist"])
+            .args(["--no-part", "--http-chunk-size", "10M"])
+            .args(["-f", "bestaudio", "-o", "-"])
+            .args(extra_args)
+            .arg(media_url.as_str());
+        info!("generated yt-dlp source command for {}", media_url);
+        Ok(command)
+    }
+
+    fn get_ffmpeg_command(
+        ffmpeg_paramenters: &FfmpegParameters,
+        input: &str,
+        protocol_whitelist: &str,
+    ) -> Command {
         debug!("generating ffmpeg command");
         let mut command = Command::new("ffmpeg");
         let command_ref = &mut command;
@@ -84,9 +132,9 @@ impl Transcoder {
             .args(["-ss", ffmpeg_paramenters.seek_time.to_string().as_str()])
             .args([
                 "-protocol_whitelist",
-                "http,https,tcp,tls",
+                protocol_whitelist,
                 "-i",
-                ffmpeg_paramenters.url.as_str(),
+                input,
             ])
             .args([
                 "-acodec",
@@ -129,14 +177,39 @@ impl Transcoder {
     ) -> Gen<Result<Bytes, impl Error>, (), impl Future<Output = ()>> {
         async fn generetor_coroutine(
             mut command: Command,
+            source_command: Option<Command>,
             expected_bytes_count: usize,
             co: Co<Result<Bytes, std::io::Error>>,
         ) {
+            let source_child = source_command.map(|mut source| {
+                let mut source_child = source
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::inherit()) // yt-dlp errors go to the container log
+                    .spawn()
+                    .expect("failed to run yt-dlp");
+                let source_out = source_child
+                    .stdout
+                    .take()
+                    .expect("failed to open yt-dlp stdout");
+                command.stdin(Stdio::from(source_out));
+                source_child
+            });
+
             let mut child = command
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
                 .expect("failed to run commnad");
+            // Close our copy of the pipe so yt-dlp gets EPIPE and exits when ffmpeg stops.
+            drop(command);
+
+            if let Some(mut source_child) = source_child {
+                std::thread::spawn(move || match source_child.wait() {
+                    Ok(status) => debug!("yt-dlp exited with {}", status),
+                    Err(e) => warn!("failed to wait for yt-dlp: {}", e),
+                });
+            }
 
             let mut err = child.stderr.take().expect("failed to open stderr");
             let mut out = child.stdout.take().expect("failed to open stdout");
@@ -272,7 +345,14 @@ impl Transcoder {
                 }
             }
         }
-        Gen::new(|co| generetor_coroutine(self.ffmpeg_command, self.expected_bytes_count, co))
+        Gen::new(|co| {
+            generetor_coroutine(
+                self.ffmpeg_command,
+                self.source_command,
+                self.expected_bytes_count,
+                co,
+            )
+        })
     }
 }
 
@@ -294,7 +374,8 @@ mod test {
             timeout_in_seconds: 600,
         };
 
-        let ffmpeg_command = Transcoder::get_ffmpeg_command(&params);
+        let ffmpeg_command =
+            Transcoder::get_ffmpeg_command(&params, params.url.as_str(), "http,https,tcp,tls");
         let ppath = ffmpeg_command.get_program();
         if let Some(x) = ppath.to_str() {
             info!("{} ", x);
@@ -360,5 +441,47 @@ mod test {
                 None => panic!("ffmpeg run with no options"),
             }
         }
+    }
+
+    #[test]
+    fn youtube_urls_are_detected() {
+        for url in [
+            "https://www.youtube.com/watch?v=abc",
+            "https://youtube.com/watch?v=abc",
+            "https://m.youtube.com/watch?v=abc",
+            "https://music.youtube.com/watch?v=abc",
+            "https://youtu.be/abc",
+        ] {
+            assert!(is_youtube_url(&Url::parse(url).unwrap()), "{url}");
+        }
+        for url in [
+            "https://www.twitch.tv/videos/1",
+            "https://notyoutube.com/watch?v=abc",
+            "https://youtube.com.evil.example/watch?v=abc",
+        ] {
+            assert!(!is_youtube_url(&Url::parse(url).unwrap()), "{url}");
+        }
+    }
+
+    #[test]
+    fn ffmpeg_reads_from_pipe_for_youtube() {
+        let params = FfmpegParameters {
+            seek_time: 0.0,
+            url: Url::parse("https://www.youtube.com/watch?v=abc").unwrap(),
+            max_rate_kbit: 64,
+            audio_codec: AudioCodec::MP3,
+            bitrate_kbit: 96,
+            expected_bytes_count: 999,
+            timeout_in_seconds: 600,
+        };
+        let command = Transcoder::get_ffmpeg_command(&params, "pipe:0", "pipe");
+        let args: Vec<String> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        let i = args.iter().position(|a| a == "-i").unwrap();
+        assert_eq!(args[i + 1], "pipe:0");
+        let w = args.iter().position(|a| a == "-protocol_whitelist").unwrap();
+        assert_eq!(args[w + 1], "pipe");
     }
 }
