@@ -10,6 +10,7 @@ concurrency: ${{ github.head_ref || github.ref_name }}
 jobs:
   cargo_version_bump:
     runs-on: ubuntu-latest
+    if: github.repository_owner == 'madiele'
     steps:
       - uses: actions/checkout@v7
       - name: Bump patch version
@@ -39,6 +40,7 @@ jobs:
   push_to_Docker_Hub_amd64:
       needs: cargo_version_bump
       runs-on: ubuntu-latest
+      if: github.repository_owner == 'madiele'
       steps:
         - name: checkout repo
           uses: actions/checkout@v7
@@ -73,6 +75,7 @@ jobs:
   push_to_Docker_Hub_arm64:
       needs: cargo_version_bump
       runs-on: ubuntu-latest
+      if: github.repository_owner == 'madiele'
       steps:
         - name: checkout repo
           uses: actions/checkout@v7
@@ -109,6 +112,7 @@ jobs:
   push_to_Docker_Hub_arm_v7:
       needs: cargo_version_bump
       runs-on: ubuntu-latest
+      if: github.repository_owner == 'madiele'
       steps:
         - name: Set Swap Space
           uses: pierotofy/set-swap-space@v1.0
@@ -149,6 +153,7 @@ jobs:
   merge_tags:
       needs: [push_to_Docker_Hub_arm64, push_to_Docker_Hub_arm_v7, push_to_Docker_Hub_amd64]
       runs-on: ubuntu-latest
+      if: github.repository_owner == 'madiele'
       steps:
         - name: checkout repo
           uses: actions/checkout@v7
